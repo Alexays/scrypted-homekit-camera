@@ -11,6 +11,7 @@ webhook, and take talk-back as raw PCM over TCP as well.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import random
@@ -64,8 +65,8 @@ SECONDARY_BITRATE = 200  # kbps
 UDP_BUFFER = 4 << 20
 # The consumer's ffmpeg takes a while to open the SDP; relays refused before then are expected.
 CONSUMER_GRACE = 20
-# The SDP carries no SPS/PPS and the E1 sends them only with its keyframe every 5 s: ffmpeg's default
-# 5 s probe can end before the first one and fail with "unspecified size".
+# Until a session's first keyframe the SDP carries no SPS/PPS, and the E1 sends one every 5 s only:
+# ffmpeg's default 5 s probe can end before it and fail with "unspecified size".
 PROBE_DURATION = 11_000_000  # us
 ACCESSORY_SILENCE = 10
 # Aqara's vendor characteristic holding the device id the Aqara cloud knows the camera by.
@@ -151,9 +152,29 @@ class Relay(asyncio.DatagramProtocol):
             return
         try:
             # RTCP shares the port (RFC 5761): its packet types sit where RTP payload types never go.
-            data = self.srtp.unprotect_rtcp(data) if 192 <= data[1] <= 223 else self.srtp.unprotect(data)
+            rtcp = 192 <= data[1] <= 223
+            data = self.srtp.unprotect_rtcp(data) if rtcp else self.srtp.unprotect(data)
         except SrtpError:
             return
+        if self.video and not rtcp:
+            # Payload between the fixed header, CSRCs and header extension, and the padding.
+            start = 12 + 4 * (data[0] & 0x0F)
+            if data[0] & 0x10:
+                start += 4 + 4 * int.from_bytes(data[start + 2:start + 4], "big")
+            stop = len(data) - (data[-1] if data[0] & 0x20 else 0)
+            nal = data[start] & 0x1F if start < stop else 0
+            if nal == 24:
+                # STAP-A, how cameras send SPS and PPS before a keyframe: each NAL unit after its 16-bit size.
+                i = start + 1
+                while i + 2 < stop:
+                    end = i + 2 + int.from_bytes(data[i:i + 2], "big")
+                    if end > stop:
+                        break
+                    if data[i + 2] & 0x1F in (7, 8):
+                        self.stream.parameter_sets[data[i + 2] & 0x1F] = data[i + 2:end]
+                    i = end
+            elif nal in (7, 8):
+                self.stream.parameter_sets[nal] = data[start:stop]
         for consumer in self.stream.consumers:
             try:
                 (consumer.video if self.video else consumer.audio).send(data)
@@ -181,6 +202,8 @@ class Stream:
         self.audio: Relay | None = None
         self.consumers: list[Consumer] = []
         self.keyframe_wanted = False
+        # Last SPS (NAL type 7) and PPS (8) of the session, for the SDP of a consumer joining it.
+        self.parameter_sets: dict[int, bytes] = {}
         self.started = 0.0
         self.lock = asyncio.Lock()
 
@@ -194,6 +217,7 @@ class Stream:
         }
 
     async def start(self, local_ip: str) -> None:
+        self.parameter_sets = {}
         loop = asyncio.get_running_loop()
         _, video = await loop.create_datagram_endpoint(lambda: Relay(self, True), local_addr=(local_ip, 0))
         _, audio = await loop.create_datagram_endpoint(lambda: Relay(self, False), local_addr=(local_ip, 0))
@@ -221,6 +245,10 @@ class Stream:
         sdp = self.session.sdp("127.0.0.1", video_port=consumer.video_port, audio_port=consumer.audio_port)
         # The relay hands over decrypted RTP.
         sdp = "".join(line for line in sdp.splitlines(keepends=True) if not line.startswith("a=crypto:"))
+        # With the parameter sets in the SDP, ffmpeg needs no keyframe to probe the stream.
+        if len(self.parameter_sets) == 2:
+            sprop = ",".join(base64.b64encode(self.parameter_sets[t]).decode() for t in (7, 8))
+            sdp = sdp.replace("packetization-mode=1", f"packetization-mode=1;sprop-parameter-sets={sprop}", 1)
         consumer.sdp_path.write_text(sdp.replace("RTP/SAVP", "RTP/AVP"))
         # A consumer joining a running session needs a keyframe now: the E1 sends one every 5 s only.
         if self.consumers:
