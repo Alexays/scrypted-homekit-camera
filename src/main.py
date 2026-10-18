@@ -64,6 +64,9 @@ SECONDARY_BITRATE = 200  # kbps
 UDP_BUFFER = 4 << 20
 # The consumer's ffmpeg takes a while to open the SDP; relays refused before then are expected.
 CONSUMER_GRACE = 20
+# The SDP carries no SPS/PPS and the E1 sends them only with its keyframe every 5 s: ffmpeg's default
+# 5 s probe can end before the first one and fail with "unspecified size".
+PROBE_DURATION = 11_000_000  # us
 ACCESSORY_SILENCE = 10
 # Aqara's vendor characteristic holding the device id the Aqara cloud knows the camera by.
 AQARA_DID = "C7EECAA7-91D9-40EB-AD0C-FFDDE3143CB9"
@@ -394,7 +397,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
         return await scrypted_sdk.mediaManager.createFFmpegMediaObject({
             "inputArguments": [
                 "-protocol_whitelist", "file,crypto,data,rtp,udp,srtp", "-buffer_size", str(UDP_BUFFER),
-                "-f", "sdp", "-i", str(consumer.sdp_path),
+                "-analyzeduration", str(PROBE_DURATION), "-f", "sdp", "-i", str(consumer.sdp_path),
             ],
             "mediaStreamOptions": stream.options(live),
         })
