@@ -29,7 +29,11 @@ subprocess.run(["cc", "-O2", "-mmacosx-version-min=26.0", "-I", BREW / "include"
 
 zip_path = dist / "plugin.zip"
 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-    for base, prefix in ((ROOT / "src", ""), (AIOHOMEKIT, "aiohomekit/"), (SDK, "scrypted_sdk/")):
+    # Only the plugin's tracked sources: src/ also holds local backups and scratch files.
+    src = subprocess.run(["git", "ls-files", "-z", "src"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    for name in sorted(filter(None, src.split("\0"))):
+        z.write(ROOT / name, str(Path(name).relative_to("src")))
+    for base, prefix in ((AIOHOMEKIT, "aiohomekit/"), (SDK, "scrypted_sdk/")):
         for path in sorted(base.rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:
                 z.write(path, prefix + str(path.relative_to(base)))
