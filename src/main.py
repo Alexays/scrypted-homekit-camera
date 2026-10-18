@@ -191,8 +191,9 @@ class Relay(asyncio.DatagramProtocol):
 class Stream:
     """One RTP stream management service of the camera: an independent live session."""
 
-    def __init__(self, id: str, cam: CameraStream, attrs, sdp_path: Path) -> None:
+    def __init__(self, id: str, cam: CameraStream, attrs, sdp_path: Path, log) -> None:
         self.id = id
+        self.log = log
         self.cam = cam
         self.width, self.height, self.fps = attrs.width, attrs.height, attrs.fps
         self.max_bitrate = MAX_BITRATE
@@ -238,7 +239,7 @@ class Stream:
             relay.srtp = Session(Policy(key=srtp.master_key + srtp.master_salt, ssrc_type=Policy.SSRC_ANY_INBOUND))
         self.session, self.video, self.audio, self.started = session, video, audio, time.monotonic()
         asyncio.ensure_future(self._send_receiver_reports(session))
-        print(f"{self.height}p stream started from {session.accessory_address.ip_address}")
+        self.log(f"{self.height}p stream started from {session.accessory_address.ip_address}")
 
     def attach(self, live: bool) -> Consumer:
         consumer = Consumer(live, self.sdp_path.with_name(self.sdp_path.stem + "-live.sdp") if live else self.sdp_path)
@@ -254,7 +255,7 @@ class Stream:
         if self.consumers:
             self.keyframe_wanted = True
         self.consumers.append(consumer)
-        print(f"{self.height}p {'live viewer' if live else 'consumer'} attached")
+        self.log(f"{self.height}p {'live viewer' if live else 'consumer'} attached")
         return consumer
 
     def detach(self, consumer: Consumer) -> None:
@@ -300,9 +301,9 @@ class Stream:
         self.audio.close()
         try:
             await asyncio.wait_for(self.cam.stop(session), 5)
-            print(f"{self.height}p stream ended")
+            self.log(f"{self.height}p stream ended")
         except Exception as exc:
-            print(f"{self.height}p stream end failed: {type(exc).__name__}: {exc}")
+            self.log(f"{self.height}p stream end failed: {type(exc).__name__}: {exc}")
 
 
 class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor, Intercom, PanTiltZoom, Settings):
@@ -331,7 +332,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
                 accessories = Accessories.from_list(await self.pairing.list_accessories_and_characteristics())
                 break
             except Exception as exc:
-                print(f"accessory unreachable, retrying: {type(exc).__name__}: {exc}")
+                self.log(f"accessory unreachable, retrying: {type(exc).__name__}: {exc}")
                 await asyncio.sleep(10)
 
         accessory = next(a for a in accessories if a.services.first(service_type=ServicesTypes.CAMERA_RTP_STREAM_MANAGEMENT))
@@ -340,7 +341,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
             attrs = max((a for c in config.config for a in c.video_attrs or []), key=lambda a: a.width * a.height)
             cam = CameraStream(self.pairing, accessory.aid, {name: service[t].iid for name, t in STREAM_CHARACTERISTICS.items()})
             sdp_path = Path(tempfile.gettempdir()) / f"homekit-camera-{self.nativeId}-{service.iid}.sdp"
-            self.streams.append(Stream(str(service.iid), cam, attrs, sdp_path))
+            self.streams.append(Stream(str(service.iid), cam, attrs, sdp_path, self.log))
         self.streams.sort(key=lambda s: s.width * s.height, reverse=True)
         for stream in self.streams[1:]:
             stream.max_bitrate = SECONDARY_BITRATE
@@ -352,9 +353,9 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
                 continue
             try:
                 await stream.cam.stop(SimpleNamespace(session_id=bytes.fromhex(stale)))
-                print(f"{stream.height}p session left open by the previous run ended")
+                self.log(f"{stream.height}p session left open by the previous run ended")
             except Exception as exc:
-                print(f"{stream.height}p session left open by the previous run already gone: {exc}")
+                self.log(f"{stream.height}p session left open by the previous run already gone: {exc}")
             self.storage.removeItem(SESSION_KEY + stream.id)
 
         handlers = {}
@@ -381,9 +382,13 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
             await self.pairing.subscribe(list(handlers))
 
         self.did = next((c.value for s in accessory.services for c in s.characteristics if c.type == AQARA_DID), None)
-        print(f"ready: streams {[f'{s.width}x{s.height}' for s in self.streams]}, motion sensor: {bool(motion)}, doorbell: {bool(doorbell)}, aqara did: {self.did}")
+        self.log(f"ready: streams {[f'{s.width}x{s.height}' for s in self.streams]}, motion sensor: {bool(motion)}, doorbell: {bool(doorbell)}, aqara did: {self.did}")
         await self.serve_talkback()
         await self.load_presets()
+
+    def log(self, message: str) -> None:
+        # The device console holds this camera only; the server log, where print also goes, mixes them all.
+        self.print(f"[{self.name}] {message}")
 
     def _on_motion(self, value) -> None:
         self.motionDetected = bool(value)
@@ -450,7 +455,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
                     continue
                 now = time.monotonic()
                 if now - stream.video.last_packet > ACCESSORY_SILENCE:
-                    print(f"{stream.height}p accessory stopped sending after {now - stream.started:.0f}s")
+                    self.log(f"{stream.height}p accessory stopped sending after {now - stream.started:.0f}s")
                     async with stream.lock:
                         await self._end(stream)
                     await self.update_position()
@@ -461,7 +466,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
                     continue
                 async with stream.lock:
                     for consumer in gone:
-                        print(f"{stream.height}p {'live viewer' if consumer.live else 'consumer'} gone after {now - consumer.started:.0f}s")
+                        self.log(f"{stream.height}p {'live viewer' if consumer.live else 'consumer'} gone after {now - consumer.started:.0f}s")
                         stream.detach(consumer)
                     if not stream.consumers:
                         await self._end(stream)
@@ -475,7 +480,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
         try:
             self.presets = await self.plugin.cloud.ptz_presets(self.did)
         except Exception as exc:
-            print(f"cannot load presets: {exc}")
+            self.log(f"cannot load presets: {exc}")
             return
         self.ptzCapabilities = {"pan": False, "tilt": False, "zoom": False, "presets": {name: name for name in self.presets}}
         if self.presets and not self.storage.getItem("ptz"):
@@ -488,15 +493,15 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
 
     async def move_to(self, preset: str | None) -> None:
         if preset not in self.presets:
-            print(f"unknown preset {preset!r}, known: {list(self.presets)}")
+            self.log(f"unknown preset {preset!r}, known: {list(self.presets)}")
             return
         try:
             await self.plugin.cloud.run_ptz_preset(self.did, self.presets[preset])
         except Exception as exc:
-            print(f"preset {preset} failed: {exc}")
+            self.log(f"preset {preset} failed: {exc}")
             return
         self.preset = preset
-        print(f"turned to preset {preset}")
+        self.log(f"turned to preset {preset}")
 
     async def view(self, watching: bool) -> None:
         """A viewer outside HomeKit starts, renews or ends watching live."""
