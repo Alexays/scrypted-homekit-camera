@@ -427,7 +427,10 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
                 await stream.start(local_ip)
                 self.storage.setItem(SESSION_KEY + stream.id, stream.session.session_id.hex())
             consumer = stream.attach(live)
-        await self.update_position()
+        if live:
+            asyncio.ensure_future(self.start_watching())  # the cloud call must not hold up the video
+        else:
+            await self.update_position()
         return await scrypted_sdk.mediaManager.createFFmpegMediaObject({
             "inputArguments": [
                 "-protocol_whitelist", "file,crypto,data,rtp,udp,srtp", "-buffer_size", str(UDP_BUFFER),
@@ -506,23 +509,32 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
 
     async def view(self, watching: bool) -> None:
         """A viewer outside HomeKit starts, renews or ends watching live."""
+        renewal = bool(self.view_until)
         self.view_until = time.monotonic() + VIEW_LEASE if watching else 0.0
+        if watching and not renewal:
+            await self.start_watching()
+        else:
+            await self.update_position()
+
+    async def start_watching(self) -> None:
         # Presets that failed to load at startup get another try, at most once a minute.
-        if watching and not self.presets and time.monotonic() >= self.presets_retry:
+        if not self.presets and time.monotonic() >= self.presets_retry:
             self.presets_retry = time.monotonic() + 60
-            await self.load_presets()
-        await self.update_position()
+            await self.load_presets()  # turns the camera itself once the presets load
+            return
+        # The camera may have been turned since this plugin last moved it (Aqara app, reboot).
+        await self.update_position(force=True)
 
     def watching(self) -> bool:
         return bool(self.view_until) or any(c.live for s in self.streams for c in s.consumers)
 
-    async def update_position(self) -> None:
+    async def update_position(self, force: bool = False) -> None:
         """Faces the privacy preset while privacy is on and nobody watches live, the watch preset otherwise."""
         if not self.privacy or not self.presets:
             return
         privacy = self.privacy.on and not self.watching()
         target = self.storage.getItem("privacyPreset" if privacy else "watchPreset")
-        if target and target != self.preset:
+        if target and (force or target != self.preset):
             await self.move_to(target)
 
     async def getSettings(self) -> list:
