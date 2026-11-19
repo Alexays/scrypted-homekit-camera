@@ -317,6 +317,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
         self.did: str | None = None
         self.presets: dict[str, int] = {}  # Aqara Home preset name -> id
         self.preset = None  # last preset this plugin moved the camera to
+        self.presets_retry = 0.0
         self.privacy: PrivacySwitch | None = None
         self.talkback: list[asyncio.subprocess.Process] = []
         self.talkback_stream: Stream | None = None
@@ -506,6 +507,10 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
     async def view(self, watching: bool) -> None:
         """A viewer outside HomeKit starts, renews or ends watching live."""
         self.view_until = time.monotonic() + VIEW_LEASE if watching else 0.0
+        # Presets that failed to load at startup get another try, at most once a minute.
+        if watching and not self.presets and time.monotonic() >= self.presets_retry:
+            self.presets_retry = time.monotonic() + 60
+            await self.load_presets()
         await self.update_position()
 
     def watching(self) -> bool:
@@ -667,7 +672,7 @@ class HomeKitCamerasPlugin(ScryptedDeviceBase, DeviceProvider, Settings, HttpReq
         self.devices: dict[str, HomeKitCamera | PrivacySwitch] = {}
         self.controller: Controller | None = None
         session = self.storage.getItem("aqaraSession")
-        self.cloud = AqaraCloud(self.storage.getItem("aqaraRegion") or "EU", json.loads(session) if session else None)
+        self.cloud = AqaraCloud(self.storage.getItem("aqaraRegion") or "EU", json.loads(session) if session else None, self._relogin)
         self.started = asyncio.ensure_future(self._start())
         try:
             asyncio.get_event_loop().add_signal_handler(signal.SIGTERM, lambda: asyncio.ensure_future(self._shutdown()))
@@ -750,7 +755,19 @@ class HomeKitCamerasPlugin(ScryptedDeviceBase, DeviceProvider, Settings, HttpReq
                 self.devices[nativeId] = HomeKitCamera(nativeId, self.controller, self)
         return self.devices[nativeId]
 
-    # Aqara account, for pan/tilt presets. The password only serves the login; the session token is kept.
+    # Aqara account, for pan/tilt presets. The password is kept to log in again when Aqara rejects the session.
+
+    async def _login(self, password: str) -> None:
+        session = await self.cloud.login(self.storage.getItem("aqaraEmail") or "", password)
+        self.storage.setItem("aqaraSession", json.dumps(session))
+
+    async def _relogin(self) -> None:
+        password = self.storage.getItem("aqaraPassword")
+        print("Aqara rejected the session, " + ("logging in again" if password else "no password stored to log in again"))
+        self.cloud.session = None
+        self.storage.removeItem("aqaraSession")
+        if password:
+            await self._login(password)
 
     async def getSettings(self) -> list:
         return [
@@ -758,7 +775,7 @@ class HomeKitCamerasPlugin(ScryptedDeviceBase, DeviceProvider, Settings, HttpReq
             {"key": "aqaraEmail", "title": "Aqara Account", "value": self.storage.getItem("aqaraEmail")},
             {
                 "key": "aqaraPassword", "title": "Aqara Password", "type": "password", "value": "",
-                "description": "Logs in when set; only the session token is stored.",
+                "description": "Logs in when set, and is stored to log in again when the session expires: use an account dedicated to this plugin.",
             },
             {
                 "key": "eventWebhook", "title": "Event Webhook",
@@ -774,11 +791,11 @@ class HomeKitCamerasPlugin(ScryptedDeviceBase, DeviceProvider, Settings, HttpReq
     async def putSetting(self, key: str, value) -> None:
         if key == "aqaraPassword":
             try:
-                session = await self.cloud.login(self.storage.getItem("aqaraEmail") or "", value)
+                await self._login(value)
             except Exception as exc:
                 print(f"Aqara login failed: {exc}")
             else:
-                self.storage.setItem("aqaraSession", json.dumps(session))
+                self.storage.setItem("aqaraPassword", value)
                 for device in self.devices.values():
                     if isinstance(device, HomeKitCamera):
                         await device.load_presets()

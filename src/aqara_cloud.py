@@ -46,9 +46,12 @@ class AqaraCloudError(Exception):
 
 
 class AqaraCloud:
-    def __init__(self, region: str, session: dict | None = None) -> None:
+    def __init__(self, region: str, session: dict | None = None, relogin=None) -> None:
         self.region = region
         self.session = session  # {"userId", "token", "phoneId"} after login
+        self.relogin = relogin  # async callable logging in again when the server rejects the token
+        # Each login revokes the previous token: cameras failing together must share one login.
+        self.login_lock = asyncio.Lock()
 
     def _request(self, method: str, path: str, sign_source: str, body: str | None, signing) -> dict:
         appid, appkey = signing
@@ -69,11 +72,22 @@ class AqaraCloud:
         with urllib.request.urlopen(request, timeout=15) as response:
             return json.loads(response.read())
 
-    async def _call(self, method: str, path: str, sign_source: str, body: str | None = None):
+    async def _send(self, method: str, path: str, sign_source: str, body: str | None) -> dict:
         for signing in SIGNING:
             reply = await asyncio.to_thread(self._request, method, path, sign_source, body, signing)
             if str(reply.get("code")) != "106":
                 break
+        return reply
+
+    async def _call(self, method: str, path: str, sign_source: str, body: str | None = None):
+        token = self.session and self.session.get("token")
+        reply = await self._send(method, path, sign_source, body)
+        # 108: the token expired or another login of the account revoked it.
+        if str(reply.get("code")) == "108" and token and self.relogin:
+            async with self.login_lock:
+                if self.session and self.session.get("token") == token:
+                    await self.relogin()
+            reply = await self._send(method, path, sign_source, body)
         if str(reply.get("code")) != "0":
             raise AqaraCloudError(f"{path}: code {reply.get('code')} {reply.get('message')}")
         return reply.get("result")

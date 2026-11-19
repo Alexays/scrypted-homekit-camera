@@ -49,8 +49,10 @@ needs Rebroadcast to hand out AAC-LC instead. For each stream, set:
 Aqara cameras such as the E1 take pan/tilt moves only from the Aqara cloud:
 the Aqara Home app itself sends them there, never over the local network. The
 plugin does the same, with the presets saved in the app, once you log in to
-your Aqara account in the plugin settings (the password only serves the login;
-the session token is kept). Request signing follows
+your Aqara account in the plugin settings. The password is stored so the plugin
+logs in again when Aqara rejects the session (it expires, or another login of the account
+revokes it): log in with an account dedicated to the plugin, invited to the
+Aqara home. Request signing follows
 [Aqara-LANLink](https://github.com/copystring/Aqara-LANLink) (MIT).
 
 Each camera gets a `<Name> Privacy` switch. While it is on, the camera faces
