@@ -63,6 +63,9 @@ MAX_BITRATE = 2000  # kbps
 SECONDARY_BITRATE = 200  # kbps
 # 1080p keyframes arrive as bursts of a few hundred packets; the 786 KB macOS default drops some.
 UDP_BUFFER = 4 << 20
+# Rebroadcast starts a viewer on a keyframe at most 2 s old for a remote view, 4 s for a local one, or makes it
+# wait for the next; left alone, the cameras send one every 5 s.
+KEYFRAME_INTERVAL = 2
 # The consumer's ffmpeg takes a while to open the SDP; relays refused before then are expected.
 CONSUMER_GRACE = 20
 # Until a session's first keyframe the SDP carries no SPS/PPS, and the E1 sends one every 5 s only:
@@ -277,9 +280,11 @@ class Stream:
                 reports.append((relay.transport, protect, struct.pack("!BBHI", 0x80, 201, 1, params.rtp_params.ssrc), (address.ip_address, port)))
         video_ssrc = session.selected.video_params.rtp_params.ssrc
         fir_seq = 0
+        asked = time.monotonic()
         while self.session is session:
-            if self.keyframe_wanted:
+            if self.keyframe_wanted or time.monotonic() - asked >= KEYFRAME_INTERVAL:
                 self.keyframe_wanted = False
+                asked = time.monotonic()
                 fir_seq = (fir_seq + 1) & 0xFF
                 transport, protect, report, destination = reports[0]
                 # Picture loss indication (PT 206 FMT 1), then full intra request (FMT 4), after the receiver report.
