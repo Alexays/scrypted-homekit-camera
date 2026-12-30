@@ -62,6 +62,8 @@ MAX_BITRATE = 2000  # kbps
 # HomeKit asks 132 to 299 kbps for a remote view, which Rebroadcast serves from the smaller stream;
 # the Aqara G4 overshoots its cap by about a quarter.
 SECONDARY_BITRATE = 200  # kbps
+# The Aqara G4 reaches the network through its chime: asked for more, it drops frames and ignores keyframe requests.
+DOORBELL_BITRATE = 800  # kbps
 # 1080p keyframes arrive as bursts of a few hundred packets; the 786 KB macOS default drops some.
 UDP_BUFFER = 4 << 20
 # Rebroadcast starts a viewer on a keyframe at most 2 s old for a remote view, 4 s for a local one, or makes it
@@ -392,6 +394,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
         if doorbell:
             handlers[(accessory.aid, doorbell[CharacteristicsTypes.INPUT_EVENT].iid)] = self._on_ring
             self.binaryState = False
+            self.streams[0].max_bitrate = DOORBELL_BITRATE
             if not self.storage.getItem("doorbell"):
                 self.storage.setItem("doorbell", "true")
                 await scrypted_sdk.deviceManager.onDeviceDiscovered(self.plugin.manifest(self.nativeId, doorbell=True))
