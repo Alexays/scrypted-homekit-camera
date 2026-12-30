@@ -42,7 +42,10 @@ audio (HomeKit Secure Video, Home Assistant, an HLS restreamer) therefore
 needs Rebroadcast to hand out AAC-LC instead. For each stream, set:
 
 - FFmpeg Input Arguments Prefix: `-fflags +genpts -c:a aac_at`
-- FFmpeg Output Prefix: `-vcodec copy -acodec aac -ar 16000 -ac 1 -b:a 32k`
+- FFmpeg Output Prefix: `-vcodec copy -acodec aac -ar 16000 -ac 1 -b:a 32k -muxdelay 0 -max_interleave_delta 1`
+
+The last two options make ffmpeg send the sound as it comes; without them it
+holds it for seconds to interleave it with the image.
 
 ## Pan/tilt and privacy
 

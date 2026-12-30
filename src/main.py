@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import random
 import signal
@@ -137,6 +138,9 @@ class Relay(asyncio.DatagramProtocol):
 
     Decrypting here, from the session's first packet, tracks the SRTP rollover counter: a consumer
     joining after the sequence number wrapped would guess it wrong and fail every packet's HMAC.
+
+    Timestamps are rewritten to the arrival time, one clock for both tracks: accessories count frames
+    instead of time (the G4 drops frames without skipping their timestamps) and report tracks hours apart.
     """
 
     def __init__(self, stream: Stream, video: bool) -> None:
@@ -145,6 +149,11 @@ class Relay(asyncio.DatagramProtocol):
         self.transport: asyncio.DatagramTransport | None = None
         self.srtp: Session | None = None
         self.last_packet = time.monotonic()
+        # Sound comes late in bursts: a 480-sample frame is due right after the previous one, never after it arrived.
+        # The 10 spare samples catch up with the clock when the accessory skips some sound.
+        self.clock, self.step = (90000, math.inf) if video else (16000, 490)
+        self.source_stamp = b""
+        self.stamp = math.inf
 
     def connection_made(self, transport) -> None:
         self.transport = transport
@@ -159,6 +168,15 @@ class Relay(asyncio.DatagramProtocol):
             data = self.srtp.unprotect_rtcp(data) if rtcp else self.srtp.unprotect(data)
         except SrtpError:
             return
+        tick = int(self.last_packet * self.clock)
+        if not rtcp:
+            if data[4:8] != self.source_stamp:
+                self.source_stamp = data[4:8]
+                self.stamp = min(self.stamp + self.step, tick)
+            data = data[:4] + struct.pack("!I", self.stamp & 0xFFFFFFFF) + data[8:]
+        elif data[1] == 200:
+            # Sender report: its NTP and RTP times are what ffmpeg lines the tracks up with.
+            data = data[:8] + struct.pack("!QI", int(self.last_packet * 2**32) & 0xFFFFFFFFFFFFFFFF, tick & 0xFFFFFFFF) + data[20:]
         if self.video and not rtcp:
             # Payload between the fixed header, CSRCs and header extension, and the padding.
             start = 12 + 4 * (data[0] & 0x0F)
