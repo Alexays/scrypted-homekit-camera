@@ -60,8 +60,9 @@ Aqara home. Request signing follows
 
 Each camera gets a `<Name> Privacy` switch. While it is on, the camera faces
 its Privacy Preset, unless someone watches live; then, and while the switch
-is off, it faces its Watch Preset. Drive the switch from presence automations
-in the Home app.
+is off, it faces its Watch Preset. Only the `live` streams carry sound while
+it is on: the plain ones, prebuffered and recorded, are silent. Drive the
+switch from presence automations in the Home app.
 
 Someone watches live while a `live` stream (`720p live`, `1080p live`) has a
 consumer. A `live` stream shares the session of its plain stream, so the

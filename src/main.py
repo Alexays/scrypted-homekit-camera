@@ -64,6 +64,8 @@ MAX_BITRATE = 2000  # kbps
 SECONDARY_BITRATE = 200  # kbps
 # The Aqara G4 reaches the network through its chime: asked for more, it drops frames and ignores keyframe requests.
 DOORBELL_BITRATE = 800  # kbps
+# RTP payload of a silent AAC-ELD frame: one AU header (90 bytes << 3), then what eld_encoder makes of zeros.
+SILENCE = bytes.fromhex("001002d0a0140a10") + b"\xa5" * 86
 # 1080p keyframes arrive as bursts of a few hundred packets; the 786 KB macOS default drops some.
 UDP_BUFFER = 4 << 20
 # Rebroadcast starts a viewer on a keyframe at most 2 s old for a remote view, 4 s for a local one, or makes it
@@ -198,9 +200,10 @@ class Relay(asyncio.DatagramProtocol):
                     i = end
             elif nal in (7, 8):
                 self.stream.parameter_sets[nal] = data[start:stop]
+        silent = b"\x80" + data[1:12] + SILENCE if not self.video and not rtcp and self.stream.private() else data
         for consumer in self.stream.consumers:
             try:
-                (consumer.video if self.video else consumer.audio).send(data)
+                (consumer.video if self.video else consumer.audio).send(data if consumer.live else silent)
             except ConnectionRefusedError:
                 # Nobody listens on the consumer port: ffmpeg has not opened the SDP yet, or has exited.
                 consumer.last_refused = self.last_packet
@@ -214,9 +217,10 @@ class Relay(asyncio.DatagramProtocol):
 class Stream:
     """One RTP stream management service of the camera: an independent live session."""
 
-    def __init__(self, id: str, cam: CameraStream, attrs, sdp_path: Path, log) -> None:
+    def __init__(self, id: str, cam: CameraStream, attrs, sdp_path: Path, log, private) -> None:
         self.id = id
         self.log = log
+        self.private = private
         self.cam = cam
         self.width, self.height, self.fps = attrs.width, attrs.height, attrs.fps
         self.max_bitrate = MAX_BITRATE
@@ -367,7 +371,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
             attrs = max((a for c in config.config for a in c.video_attrs or []), key=lambda a: a.width * a.height)
             cam = CameraStream(self.pairing, accessory.aid, {name: service[t].iid for name, t in STREAM_CHARACTERISTICS.items()})
             sdp_path = Path(tempfile.gettempdir()) / f"homekit-camera-{self.nativeId}-{service.iid}.sdp"
-            self.streams.append(Stream(str(service.iid), cam, attrs, sdp_path, self.log))
+            self.streams.append(Stream(str(service.iid), cam, attrs, sdp_path, self.log, self.private))
         self.streams.sort(key=lambda s: s.width * s.height, reverse=True)
         for stream in self.streams[1:]:
             stream.max_bitrate = SECONDARY_BITRATE
@@ -551,6 +555,10 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
         # The camera may have been turned since this plugin last moved it (Aqara app, reboot).
         await self.update_position(force=True)
 
+    def private(self) -> bool:
+        # Scrypted may create the switch after the streams start: a camera known to have one stays private until then.
+        return bool(self.privacy.on if self.privacy else self.storage.getItem("ptz"))
+
     def watching(self) -> bool:
         return bool(self.view_until) or any(c.live for s in self.streams for c in s.consumers)
 
@@ -558,7 +566,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
         """Faces the privacy preset while privacy is on and nobody watches live, the watch preset otherwise."""
         if not self.privacy or not self.presets:
             return
-        privacy = self.privacy.on and not self.watching()
+        privacy = self.private() and not self.watching()
         target = self.storage.getItem("privacyPreset" if privacy else "watchPreset")
         if target and (force or target != self.preset):
             await self.move_to(target)
@@ -686,7 +694,7 @@ class HomeKitCamera(ScryptedDeviceBase, VideoCamera, MotionSensor, BinarySensor,
 
 
 class PrivacySwitch(ScryptedDeviceBase, OnOff):
-    """On: the camera faces its privacy preset unless someone watches live."""
+    """On: the camera faces its privacy preset unless someone watches live, and only live streams carry sound."""
 
     def __init__(self, nativeId: str, camera: HomeKitCamera) -> None:
         super().__init__(nativeId)
